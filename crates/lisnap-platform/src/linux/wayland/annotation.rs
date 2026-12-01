@@ -25,6 +25,30 @@ pub(crate) enum EditorTool {
     Mosaic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RectangleStyle {
+    #[default]
+    Outline,
+    Solid,
+}
+
+impl RectangleStyle {
+    pub(crate) fn menu_value(self) -> i32 {
+        match self {
+            Self::Outline => 0,
+            Self::Solid => 1,
+        }
+    }
+
+    pub(crate) fn from_menu_value(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Outline),
+            1 => Some(Self::Solid),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolbarAction {
     Color,
@@ -58,7 +82,7 @@ impl RectI {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Annotation {
     Pen { points: Vec<(f64, f64)>, width: i32, color: [u8; 4] },
-    Rectangle { start: (f64, f64), end: (f64, f64), width: i32, color: [u8; 4] },
+    Rectangle { start: (f64, f64), end: (f64, f64), width: i32, color: [u8; 4], style: RectangleStyle },
     Arrow { start: (f64, f64), end: (f64, f64), width: i32, color: [u8; 4] },
     Text { position: (f64, f64), text: String, font_size: i32, color: [u8; 4] },
     Number { center: (f64, f64), value: u32, font_size: i32, color: [u8; 4] },
@@ -68,7 +92,7 @@ pub(crate) enum Annotation {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DraftAnnotation {
     Pen { points: Vec<(f64, f64)>, width: i32, color: [u8; 4] },
-    Rectangle { start: (f64, f64), end: (f64, f64), width: i32, color: [u8; 4] },
+    Rectangle { start: (f64, f64), end: (f64, f64), width: i32, color: [u8; 4], style: RectangleStyle },
     Arrow { start: (f64, f64), end: (f64, f64), width: i32, color: [u8; 4] },
     Mosaic { start: (f64, f64), end: (f64, f64), block_size: i32 },
 }
@@ -182,6 +206,7 @@ pub(crate) struct ToolbarLayout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextMenuKind {
     Stroke,
+    RectangleStyle,
     Font,
     Color,
     CustomColor,
@@ -563,7 +588,7 @@ pub(crate) fn context_menu_layout(tool: EditorTool, point: (f64, f64), screen: P
     let values = match kind {
         ContextMenuKind::Stroke => STROKE_SIZES,
         ContextMenuKind::Font => FONT_SIZES,
-        ContextMenuKind::Color | ContextMenuKind::CustomColor => STROKE_SIZES,
+        ContextMenuKind::Color | ContextMenuKind::CustomColor | ContextMenuKind::RectangleStyle => STROKE_SIZES,
         ContextMenuKind::Mosaic => MOSAIC_SIZES,
     };
     let screen_width = i32::try_from(screen.width).unwrap_or(i32::MAX);
@@ -587,6 +612,33 @@ pub(crate) fn context_menu_layout(tool: EditorTool, point: (f64, f64), screen: P
         })
         .collect();
     ContextMenu { kind, bounds, options }
+}
+
+pub(crate) fn rectangle_style_menu_layout(toolbar: &ToolbarLayout, screen: PixelSize) -> ContextMenu {
+    let size = PixelSize { width: 190, height: 112 };
+    let button = toolbar
+        .buttons
+        .iter()
+        .find(|(action, _)| *action == ToolbarAction::Tool(EditorTool::Rectangle))
+        .map_or(toolbar.bounds, |(_, rect)| *rect);
+    let below = toolbar.bounds.y + toolbar.bounds.height + 6;
+    let y = if i64::from(below) + i64::from(size.height) <= i64::from(screen.height) {
+        below
+    } else {
+        toolbar.bounds.y - size.height as i32 - 6
+    };
+    let bounds = popup_bounds((f64::from(button.x), f64::from(y)), screen, size);
+    let options = [RectangleStyle::Outline, RectangleStyle::Solid]
+        .into_iter()
+        .enumerate()
+        .map(|(index, style)| {
+            (
+                style.menu_value(),
+                RectI { x: bounds.x + 7, y: bounds.y + 32 + index as i32 * 36, width: bounds.width - 14, height: 34 },
+            )
+        })
+        .collect();
+    ContextMenu { kind: ContextMenuKind::RectangleStyle, bounds, options }
 }
 
 const TOOLBAR_BUTTON: i32 = 40;
@@ -878,6 +930,7 @@ pub(crate) fn render_context_menu_patch(
     }
     let label = match menu.kind {
         ContextMenuKind::Stroke => "LINE WIDTH",
+        ContextMenuKind::RectangleStyle => "RECTANGLE",
         ContextMenuKind::Font => "FONT SIZE",
         ContextMenuKind::Color => "DRAW COLOR",
         ContextMenuKind::Mosaic => "MOSAIC BLOCK",
@@ -886,6 +939,18 @@ pub(crate) fn render_context_menu_patch(
     raster.draw_text_bitmap((menu.bounds.x + 12, menu.bounds.y + 8), label, 2, TOOLBAR_ICON);
     for (value, rect) in &menu.options {
         raster.fill_rect(*rect, if *value == selected { MENU_SELECTED_BG } else { TOOLBAR_BUTTON_BG });
+        if menu.kind == ContextMenuKind::RectangleStyle {
+            let icon = RectI { x: rect.x + 12, y: rect.y + 8, width: 26, height: 18 };
+            let label = if *value == RectangleStyle::Solid.menu_value() {
+                raster.fill_rect(icon, TOOLBAR_ICON);
+                "SOLID"
+            } else {
+                raster.draw_rect_outline(icon, 2, TOOLBAR_ICON);
+                "OUTLINE"
+            };
+            raster.draw_text_bitmap((rect.x + 52, rect.y + 10), label, 2, TOOLBAR_ICON);
+            continue;
+        }
         if menu.kind == ContextMenuKind::Color {
             if let Some((name, color)) = PALETTE.get(*value as usize) {
                 raster.fill_rect(RectI { x: rect.x + 6, y: rect.y + 6, width: 20, height: 22 }, *color);
@@ -905,7 +970,7 @@ pub(crate) fn render_context_menu_patch(
             ),
             ContextMenuKind::Font => raster.draw_text_bitmap((rect.x + 16, rect.y + 8), "Aa", 2, TOOLBAR_ICON),
             ContextMenuKind::Mosaic => raster.draw_text_bitmap((rect.x + 16, rect.y + 8), "####", 2, TOOLBAR_ICON),
-            ContextMenuKind::Color | ContextMenuKind::CustomColor => {}
+            ContextMenuKind::Color | ContextMenuKind::CustomColor | ContextMenuKind::RectangleStyle => {}
         }
         raster.draw_text_bitmap((rect.x + 96, rect.y + 8), &format!("{value} px"), 2, TOOLBAR_ICON);
     }
@@ -1009,7 +1074,13 @@ pub(crate) fn draft_damage_regions(
                     }
                 }
             }
-            DraftAnnotation::Rectangle { start, end, width, .. } => {
+            DraftAnnotation::Rectangle { start, end, style: RectangleStyle::Solid, .. } => {
+                if let Some(rect) = rect_from_points(transform_point(*start, 1.0, 1.0), transform_point(*end, 1.0, 1.0))
+                {
+                    regions.push(rect);
+                }
+            }
+            DraftAnnotation::Rectangle { start, end, width, style: RectangleStyle::Outline, .. } => {
                 if let Some(rect) = rect_from_points(transform_point(*start, 1.0, 1.0), transform_point(*end, 1.0, 1.0))
                 {
                     let margin = (*width + 1) / 2 + 2;
@@ -1394,9 +1465,13 @@ pub(crate) fn translate_annotation(annotation: &Annotation, dx: f64, dy: f64) ->
         Annotation::Pen { points, width, color } => {
             Annotation::Pen { points: points.iter().copied().map(move_point).collect(), width: *width, color: *color }
         }
-        Annotation::Rectangle { start, end, width, color } => {
-            Annotation::Rectangle { start: move_point(*start), end: move_point(*end), width: *width, color: *color }
-        }
+        Annotation::Rectangle { start, end, width, color, style } => Annotation::Rectangle {
+            start: move_point(*start),
+            end: move_point(*end),
+            width: *width,
+            color: *color,
+            style: *style,
+        },
         Annotation::Arrow { start, end, width, color } => {
             Annotation::Arrow { start: move_point(*start), end: move_point(*end), width: *width, color: *color }
         }
@@ -1625,12 +1700,8 @@ fn svg_number(tag: &str, name: &str) -> Option<f64> {
 fn draw_annotation(raster: &mut Raster, annotation: &Annotation, sx: f64, sy: f64, source: Option<&MosaicSource>) {
     match annotation {
         Annotation::Pen { points, width, color } => draw_pen(raster, points, *width, sx, sy, *color),
-        Annotation::Rectangle { start, end, width, color } => {
-            let start = transform_point(*start, sx, sy);
-            let end = transform_point(*end, sx, sy);
-            if let Some(rect) = rect_from_points(start, end) {
-                raster.draw_rect_outline(rect, scaled_width(sx, sy, f64::from(*width)), *color);
-            }
+        Annotation::Rectangle { start, end, width, color, style } => {
+            draw_rectangle(raster, *start, *end, scaled_width(sx, sy, f64::from(*width)), *style, *color, (sx, sy));
         }
         Annotation::Arrow { start, end, width, color } => {
             draw_arrow(
@@ -1656,10 +1727,8 @@ fn draw_annotation(raster: &mut Raster, annotation: &Annotation, sx: f64, sy: f6
 fn draw_draft(raster: &mut Raster, draft: &DraftAnnotation, sx: f64, sy: f64, source: Option<&MosaicSource>) {
     match draft {
         DraftAnnotation::Pen { points, width, color } => draw_pen(raster, points, *width, sx, sy, *color),
-        DraftAnnotation::Rectangle { start, end, width, color } => {
-            if let Some(rect) = rect_from_points(transform_point(*start, sx, sy), transform_point(*end, sx, sy)) {
-                raster.draw_rect_outline(rect, scaled_width(sx, sy, f64::from(*width)), *color);
-            }
+        DraftAnnotation::Rectangle { start, end, width, color, style } => {
+            draw_rectangle(raster, *start, *end, scaled_width(sx, sy, f64::from(*width)), *style, *color, (sx, sy));
         }
         DraftAnnotation::Arrow { start, end, width, color } => {
             draw_arrow(
@@ -1676,6 +1745,25 @@ fn draw_draft(raster: &mut Raster, draft: &DraftAnnotation, sx: f64, sy: f64, so
                 raster.draw_rect_outline(rect, 2, [220, 231, 248, 255]);
                 let _ = source;
             }
+        }
+    }
+}
+
+fn draw_rectangle(
+    raster: &mut Raster,
+    start: (f64, f64),
+    end: (f64, f64),
+    width: i32,
+    style: RectangleStyle,
+    color: [u8; 4],
+    scale: (f64, f64),
+) {
+    if let Some(rect) =
+        rect_from_points(transform_point(start, scale.0, scale.1), transform_point(end, scale.0, scale.1))
+    {
+        match style {
+            RectangleStyle::Outline => raster.draw_rect_outline(rect, width, color),
+            RectangleStyle::Solid => raster.fill_rect(rect, color),
         }
     }
 }
@@ -2441,8 +2529,13 @@ mod tests {
 
     #[test]
     fn selection_dashes_lie_outside_shapes_and_are_preview_only() {
-        let annotation =
-            Annotation::Rectangle { start: (60.0, 60.0), end: (140.0, 130.0), width: 3, color: PALETTE[6].1 };
+        let annotation = Annotation::Rectangle {
+            start: (60.0, 60.0),
+            end: (140.0, 130.0),
+            width: 3,
+            color: PALETTE[6].1,
+            style: RectangleStyle::Outline,
+        };
         let region = RectI { x: 35, y: 35, width: 130, height: 120 };
         let bounds = annotation_bounds(&annotation);
         let frame = selection_outer_bounds(&annotation);
@@ -2466,8 +2559,13 @@ mod tests {
 
     #[test]
     fn selection_damage_is_thin_and_arrow_endpoint_handles_are_interactive() {
-        let annotation =
-            Annotation::Rectangle { start: (70.0, 80.0), end: (1670.0, 880.0), width: 3, color: DEFAULT_COLOR };
+        let annotation = Annotation::Rectangle {
+            start: (70.0, 80.0),
+            end: (1670.0, 880.0),
+            width: 3,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        };
         let clip = RectI { x: 0, y: 0, width: 1920, height: 1080 };
         let regions = selected_annotation_damage(&annotation, clip);
         assert_eq!(regions.len(), 4);
@@ -2494,8 +2592,13 @@ mod tests {
     #[test]
     fn rectangle_draft_damage_only_tracks_outline_strips() {
         let selection = RectI { x: 0, y: 0, width: 1920, height: 1080 };
-        let draft =
-            DraftAnnotation::Rectangle { start: (100.0, 100.0), end: (1700.0, 900.0), width: 3, color: DEFAULT_COLOR };
+        let draft = DraftAnnotation::Rectangle {
+            start: (100.0, 100.0),
+            end: (1700.0, 900.0),
+            width: 3,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        };
         let regions = draft_damage_regions(Some(&draft), None, selection);
         assert_eq!(regions.len(), 4);
         let damaged_pixels: i64 = regions.iter().map(|rect| i64::from(rect.width) * i64::from(rect.height)).sum();
@@ -2503,9 +2606,139 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_style_popup_has_two_choices_and_stays_on_screen() {
+        let screen = PixelSize { width: 1024, height: 768 };
+        for selection in
+            [RectI { x: 100, y: 40, width: 400, height: 180 }, RectI { x: 600, y: 400, width: 400, height: 340 }]
+        {
+            let toolbar = toolbar_layout(selection, screen);
+            let menu = rectangle_style_menu_layout(&toolbar, screen);
+            assert_eq!(menu.kind, ContextMenuKind::RectangleStyle);
+            assert_eq!(menu.options.len(), 2);
+            assert!(menu.bounds.x >= 0 && menu.bounds.y >= 0);
+            assert!(menu.bounds.x + menu.bounds.width <= screen.width as i32);
+            assert!(menu.bounds.y + menu.bounds.height <= screen.height as i32);
+            assert!(intersect_rect(menu.bounds, toolbar.bounds).is_none());
+            for (value, rect) in &menu.options {
+                assert_eq!(menu.hit_test((f64::from(rect.x + 15), f64::from(rect.y + 15))), Some(*value));
+                assert!(RectangleStyle::from_menu_value(*value).is_some());
+            }
+            assert_eq!(menu.hit_test((f64::from(menu.bounds.x - 1), f64::from(menu.bounds.y))), None);
+            let outline = render_context_menu_patch(&menu, RectangleStyle::Outline.menu_value(), DEFAULT_COLOR, None);
+            let solid = render_context_menu_patch(&menu, RectangleStyle::Solid.menu_value(), DEFAULT_COLOR, None);
+            assert_ne!(outline, solid);
+            let sample = |x: i32, y: i32| {
+                let index = ((y - menu.bounds.y) as usize * CONTEXT_MENU_SIZE.width as usize
+                    + (x - menu.bounds.x) as usize)
+                    * 4;
+                &outline[index..index + 4]
+            };
+            let outline_option = menu.options[0].1;
+            let solid_option = menu.options[1].1;
+            assert!(sample(outline_option.x + 25, outline_option.y + 17)[3] < 255);
+            assert_eq!(
+                sample(solid_option.x + 25, solid_option.y + 17),
+                &[TOOLBAR_ICON[2], TOOLBAR_ICON[1], TOOLBAR_ICON[0], 255],
+            );
+        }
+        assert_eq!(RectangleStyle::default(), RectangleStyle::Outline);
+        assert_eq!(RectangleStyle::from_menu_value(2), None);
+    }
+
+    #[test]
+    fn rectangle_styles_match_preview_and_keep_outline_interior_clear() {
+        let region = RectI { x: 0, y: 0, width: 100, height: 80 };
+        let color = [28, 172, 231, 255];
+        for style in [RectangleStyle::Outline, RectangleStyle::Solid] {
+            // Reverse-direction drags use the same normalized geometry.
+            let draft = DraftAnnotation::Rectangle { start: (80.0, 60.0), end: (20.0, 15.0), width: 3, color, style };
+            let annotation = Annotation::Rectangle { start: (80.0, 60.0), end: (20.0, 15.0), width: 3, color, style };
+            let preview = render_draft_patch(region, Some(&draft), None, false);
+            assert_eq!(preview, render_annotations_patch(region, &[annotation]));
+            let at = |x: usize, y: usize| &preview[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4];
+            assert_eq!(at(10, 10), &[0; 4]);
+            assert_eq!(at(20, 30), &[color[2], color[1], color[0], 255]);
+            if style == RectangleStyle::Outline {
+                assert_eq!(at(50, 40), &[0; 4]);
+            } else {
+                assert_eq!(at(50, 40), &[color[2], color[1], color[0], 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn solid_rectangle_draft_damage_covers_the_interior_and_clips_to_selection() {
+        let selection = RectI { x: 30, y: 30, width: 100, height: 80 };
+        for style in [RectangleStyle::Outline, RectangleStyle::Solid] {
+            let draft = DraftAnnotation::Rectangle {
+                start: (120.0, 100.0),
+                end: (10.0, 10.0),
+                width: 12,
+                color: DEFAULT_COLOR,
+                style,
+            };
+            let regions = draft_damage_regions(Some(&draft), None, selection);
+            let pixels = render_draft_patch(selection, Some(&draft), None, false);
+            for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[3] != 0 {
+                    let point = (
+                        f64::from(selection.x) + (index % selection.width as usize) as f64,
+                        f64::from(selection.y) + (index / selection.width as usize) as f64,
+                    );
+                    assert!(regions.iter().any(|region| region.contains(point)));
+                }
+            }
+            if style == RectangleStyle::Solid {
+                assert_eq!(regions, vec![RectI { x: 30, y: 30, width: 90, height: 70 }]);
+            }
+            assert!(regions.iter().all(|region| intersect_rect(*region, selection) == Some(*region)));
+        }
+    }
+
+    #[test]
+    fn both_rectangle_styles_export_with_color_and_display_scaling() {
+        let logical = PixelSize { width: 60, height: 50 };
+        let size = PixelSize { width: 120, height: 100 };
+        let background = [10, 20, 30, 255];
+        let color = [32, 170, 230, 255];
+        let frame = CaptureFrame {
+            screen: ScreenInfo {
+                id: "DP-1".into(),
+                name: "Display".into(),
+                logical_geometry: None,
+                pixel_size: size,
+                scale_factor: Some(2.0),
+            },
+            image: RgbaImage::new(size, background.repeat(120 * 100)).unwrap(),
+            captured_at: SystemTime::now(),
+        };
+        for style in [RectangleStyle::Outline, RectangleStyle::Solid] {
+            let annotation = Annotation::Rectangle { start: (50.0, 40.0), end: (10.0, 8.0), width: 2, color, style };
+            let crop = compose_annotated_crop(
+                &frame,
+                logical,
+                PixelRect { x: 10, y: 10, width: 100, height: 80 },
+                &[annotation],
+            )
+            .unwrap();
+            let at =
+                |x: usize, y: usize| &crop.pixels()[((y - 10) * 100 + x - 10) * 4..((y - 10) * 100 + x - 10) * 4 + 4];
+            assert_eq!(at(12, 12), &background);
+            assert_eq!(at(20, 40), &color);
+            assert_eq!(at(60, 40), if style == RectangleStyle::Solid { &color } else { &background });
+            assert_eq!(crop.size(), PixelSize { width: 100, height: 80 });
+        }
+    }
+
+    #[test]
     fn patch_renderer_uses_region_local_storage() {
-        let draft =
-            DraftAnnotation::Rectangle { start: (100.0, 100.0), end: (500.0, 300.0), width: 3, color: DEFAULT_COLOR };
+        let draft = DraftAnnotation::Rectangle {
+            start: (100.0, 100.0),
+            end: (500.0, 300.0),
+            width: 3,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        };
         let region = RectI { x: 96, y: 96, width: 409, height: 9 };
         let pixels = render_draft_patch(region, Some(&draft), None, false);
         assert_eq!(pixels.len(), region.width as usize * region.height as usize * 4);
@@ -2674,8 +2907,13 @@ mod tests {
     #[test]
     fn wide_draft_strokes_extend_damage_bounds() {
         let selection = RectI { x: 0, y: 0, width: 500, height: 500 };
-        let draft =
-            DraftAnnotation::Rectangle { start: (50.0, 60.0), end: (200.0, 220.0), width: 12, color: DEFAULT_COLOR };
+        let draft = DraftAnnotation::Rectangle {
+            start: (50.0, 60.0),
+            end: (200.0, 220.0),
+            width: 12,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        };
         let regions = draft_damage_regions(Some(&draft), None, selection);
         assert!(regions[0].y <= 60 - 6);
         assert!(regions[2].x <= 50 - 6);
@@ -2686,8 +2924,20 @@ mod tests {
     #[test]
     fn different_stroke_widths_render_differently() {
         let region = RectI { x: 5, y: 5, width: 70, height: 70 };
-        let thin = [Annotation::Rectangle { start: (20.0, 20.0), end: (50.0, 50.0), width: 1, color: DEFAULT_COLOR }];
-        let thick = [Annotation::Rectangle { start: (20.0, 20.0), end: (50.0, 50.0), width: 12, color: DEFAULT_COLOR }];
+        let thin = [Annotation::Rectangle {
+            start: (20.0, 20.0),
+            end: (50.0, 50.0),
+            width: 1,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        }];
+        let thick = [Annotation::Rectangle {
+            start: (20.0, 20.0),
+            end: (50.0, 50.0),
+            width: 12,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        }];
         let a = render_annotations_patch(region, &thin);
         let b = render_annotations_patch(region, &thick);
         assert_ne!(a, b);
@@ -2711,7 +2961,13 @@ mod tests {
         let ann = [
             Annotation::Pen { points: vec![(10.0, 10.0), (90.0, 10.0)], width: 3, color },
             Annotation::Arrow { start: (10.0, 20.0), end: (90.0, 20.0), width: 3, color },
-            Annotation::Rectangle { start: (10.0, 35.0), end: (90.0, 95.0), width: 3, color },
+            Annotation::Rectangle {
+                start: (10.0, 35.0),
+                end: (90.0, 95.0),
+                width: 3,
+                color,
+                style: RectangleStyle::Outline,
+            },
             Annotation::Text { position: (110.0, 10.0), text: "中文Test".into(), font_size: 24, color },
             Annotation::Mosaic { start: (110.0, 40.0), end: (160.0, 100.0), block_size: 18 },
         ];
@@ -2730,7 +2986,20 @@ mod tests {
         let variants = [
             Annotation::Pen { points: vec![(10.0, 20.0), (50.0, 60.0)], width: 8, color },
             Annotation::Arrow { start: (15.0, 10.0), end: (55.0, 35.0), width: 5, color },
-            Annotation::Rectangle { start: (15.0, 25.0), end: (55.0, 85.0), width: 12, color },
+            Annotation::Rectangle {
+                start: (15.0, 25.0),
+                end: (55.0, 85.0),
+                width: 12,
+                color,
+                style: RectangleStyle::Outline,
+            },
+            Annotation::Rectangle {
+                start: (15.0, 25.0),
+                end: (55.0, 85.0),
+                width: 12,
+                color,
+                style: RectangleStyle::Solid,
+            },
             Annotation::Text { position: (30.0, 50.0), text: "中文Test".into(), font_size: 40, color },
             Annotation::Mosaic { start: (100.0, 100.0), end: (150.0, 150.0), block_size: 24 },
         ];
@@ -2954,8 +3223,13 @@ mod tests {
             image: RgbaImage::new(PixelSize { width: 20, height: 20 }, vec![0; 20 * 20 * 4]).unwrap(),
             captured_at: SystemTime::now(),
         };
-        let annotations =
-            vec![Annotation::Rectangle { start: (2.0, 2.0), end: (10.0, 10.0), width: 3, color: DEFAULT_COLOR }];
+        let annotations = vec![Annotation::Rectangle {
+            start: (2.0, 2.0),
+            end: (10.0, 10.0),
+            width: 3,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        }];
         let crop = compose_annotated_crop(
             &frame,
             PixelSize { width: 20, height: 20 },

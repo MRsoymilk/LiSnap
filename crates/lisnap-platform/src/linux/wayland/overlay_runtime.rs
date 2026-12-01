@@ -13,14 +13,15 @@ use super::WaylandEditorOutputHandler;
 use super::annotation::{
     Annotation, ArrowHandle, CONTEXT_MENU_SIZE, CUSTOM_DRAG_HUE, CUSTOM_DRAG_SV, CUSTOM_HUE_ID, CUSTOM_SV_ID,
     ContextMenu, ContextMenuKind, CustomColorEditor, DEFAULT_COLOR, DraftAnnotation, EditorTool, MosaicSource, PALETTE,
-    RectI as AnnotationRect, SELECTION_DIMENSIONS_SIZE, SelectionDimensions, TextDraft, ToolbarAction,
+    RectI as AnnotationRect, RectangleStyle, SELECTION_DIMENSIONS_SIZE, SelectionDimensions, TextDraft, ToolbarAction,
     annotation_damage_regions, annotation_hit_test, arrow_handle_hit_test, color_menu_layout, compose_annotated_crop,
     context_menu_layout, custom_color_menu_layout, custom_hue_at, custom_sat_value_at, custom_slider_value,
     draft_damage_regions, key_to_ascii, normalized_rect, number_radius, preload_system_font,
-    render_annotations_patch_with_source, render_context_menu_patch, render_draft_patch_with_move,
-    render_feedback_patch, render_magnifier_patch, render_pin_header_patch, render_selection_dimensions_patch,
-    render_toolbar_patch_with_color, rgba_to_wayland_argb_in_place, selected_annotation_damage,
-    selected_annotation_hit_test, selection_dimensions_layout, toolbar_layout, translate_annotation_in_selection,
+    rectangle_style_menu_layout, render_annotations_patch_with_source, render_context_menu_patch,
+    render_draft_patch_with_move, render_feedback_patch, render_magnifier_patch, render_pin_header_patch,
+    render_selection_dimensions_patch, render_toolbar_patch_with_color, rgba_to_wayland_argb_in_place,
+    selected_annotation_damage, selected_annotation_hit_test, selection_dimensions_layout, toolbar_layout,
+    translate_annotation_in_selection,
 };
 use super::feedback::{EditorFeedback, FEEDBACK_SIZE, feedback_layout};
 use super::magnifier::{MAGNIFIER_SIZE, magnifier_preview};
@@ -718,6 +719,7 @@ struct RuntimeState {
     draft_annotation: Option<DraftAnnotation>,
     text_draft: Option<TextDraft>,
     stroke_width: i32,
+    rectangle_style: RectangleStyle,
     font_size: i32,
     number_size: i32,
     mosaic_block_size: i32,
@@ -2179,6 +2181,7 @@ fn redraw_editor(state: &mut RuntimeState, connection: &Connection) {
             let pixels = if let Some(menu) = state.context_menu.as_ref() {
                 let selected = match menu.kind {
                     ContextMenuKind::Stroke => state.stroke_width,
+                    ContextMenuKind::RectangleStyle => state.rectangle_style.menu_value(),
                     ContextMenuKind::Font => {
                         if state.active_tool == EditorTool::Number {
                             state.number_size
@@ -2631,6 +2634,15 @@ fn begin_editor_context_menu(state: &mut RuntimeState, point: (f64, f64), connec
 
 fn apply_editor_context_choice(state: &mut RuntimeState, kind: ContextMenuKind, value: i32) {
     match kind {
+        ContextMenuKind::RectangleStyle => {
+            if let Some(style) = RectangleStyle::from_menu_value(value) {
+                state.rectangle_style = style;
+                if let Some(DraftAnnotation::Rectangle { style: current, .. }) = state.draft_annotation.as_mut() {
+                    *current = style;
+                    state.draft_dirty = true;
+                }
+            }
+        }
         ContextMenuKind::Stroke => {
             state.stroke_width = value;
             if let Some(draft) = state.draft_annotation.as_mut() {
@@ -2869,6 +2881,9 @@ fn begin_editor_pointer(state: &mut RuntimeState, point: (f64, f64), connection:
     if let Some(menu) = state.context_menu.as_ref() {
         let kind = menu.kind;
         let choice = menu.hit_test(point);
+        // A click on the canvas can start drawing with the default/current
+        // rectangle style immediately; clicks inside the popup remain consumed.
+        let continue_to_canvas = kind == ContextMenuKind::RectangleStyle && !menu.bounds.contains(point);
         match (kind, choice) {
             (ContextMenuKind::CustomColor, _) => press_custom_color_editor(state, point),
             (ContextMenuKind::Color, Some(value)) if value == PALETTE.len() as i32 => {
@@ -2878,8 +2893,12 @@ fn begin_editor_pointer(state: &mut RuntimeState, point: (f64, f64), connection:
             (_, None) => close_editor_context_menu(state),
         }
         state.drag_anchor = None;
+        // Also repaint when the dismissing click is outside both the canvas and
+        // toolbar, where the normal pointer path may return without drawing.
         redraw_editor(state, connection);
-        return;
+        if !continue_to_canvas {
+            return;
+        }
     }
     let Some(selection) = state.selection_logical else {
         return;
@@ -2894,6 +2913,12 @@ fn begin_editor_pointer(state: &mut RuntimeState, point: (f64, f64), connection:
             }
         } else {
             handle_toolbar_action(state, action);
+            if action == ToolbarAction::Tool(EditorTool::Rectangle)
+                && let (Some(toolbar), Some(screen)) = (toolbar.as_ref(), state.logical_size)
+            {
+                state.context_menu = Some(rectangle_style_menu_layout(toolbar, screen));
+                state.menu_dirty = true;
+            }
         }
         redraw_editor(state, connection);
         return;
@@ -2962,8 +2987,13 @@ fn begin_editor_pointer(state: &mut RuntimeState, point: (f64, f64), connection:
             state.drag_anchor = Some(point);
         }
         EditorTool::Rectangle => {
-            state.draft_annotation =
-                Some(DraftAnnotation::Rectangle { start: point, end: point, width: state.stroke_width, color });
+            state.draft_annotation = Some(DraftAnnotation::Rectangle {
+                start: point,
+                end: point,
+                width: state.stroke_width,
+                color,
+                style: state.rectangle_style,
+            });
             state.drag_anchor = Some(point);
         }
         EditorTool::Arrow => {
@@ -3055,10 +3085,10 @@ fn finish_editor_pointer(state: &mut RuntimeState, connection: &Connection) {
             DraftAnnotation::Pen { points, width, color } if points.len() >= 2 => {
                 Some(Annotation::Pen { points, width, color })
             }
-            DraftAnnotation::Rectangle { start, end, width, color }
+            DraftAnnotation::Rectangle { start, end, width, color, style }
                 if state.logical_size.is_some_and(|size| normalized_rect(start, end, size).is_some()) =>
             {
-                Some(Annotation::Rectangle { start, end, width, color })
+                Some(Annotation::Rectangle { start, end, width, color, style })
             }
             DraftAnnotation::Arrow { start, end, width, color } if start != end => {
                 Some(Annotation::Arrow { start, end, width, color })
@@ -4208,13 +4238,184 @@ mod tests {
         (Connection::from_socket(client).unwrap(), server)
     }
 
+    fn rectangle_test_state() -> RuntimeState {
+        RuntimeState { active_tool: EditorTool::Pen, stroke_width: 3, ..number_test_state() }
+    }
+
+    fn rectangle_button_point(state: &RuntimeState) -> (f64, f64) {
+        let toolbar = toolbar_layout(state.selection_logical.unwrap(), state.logical_size.unwrap());
+        let rect =
+            toolbar.buttons.iter().find(|(action, _)| *action == ToolbarAction::Tool(EditorTool::Rectangle)).unwrap().1;
+        (f64::from(rect.x + 20), f64::from(rect.y + 20))
+    }
+
+    fn choose_rectangle_style(state: &mut RuntimeState, style: RectangleStyle, connection: &Connection) {
+        let button = rectangle_button_point(state);
+        begin_editor_pointer(state, button, connection);
+        finish_editor_pointer(state, connection);
+        let menu = state.context_menu.as_ref().unwrap();
+        assert_eq!(menu.kind, ContextMenuKind::RectangleStyle);
+        let rect = menu.options.iter().find(|(value, _)| *value == style.menu_value()).unwrap().1;
+        begin_editor_pointer(state, (f64::from(rect.x + 20), f64::from(rect.y + 17)), connection);
+        finish_editor_pointer(state, connection);
+        assert!(state.context_menu.is_none());
+        assert!(state.draft_annotation.is_none());
+    }
+
+    #[test]
+    fn rectangle_button_opens_style_popup_and_default_outline_can_be_drawn_directly() {
+        let (connection, _server) = test_pointer_connection();
+        let mut state = rectangle_test_state();
+        let button = rectangle_button_point(&state);
+        begin_editor_pointer(&mut state, button, &connection);
+        finish_editor_pointer(&mut state, &connection);
+        assert_eq!(state.active_tool, EditorTool::Rectangle);
+        assert_eq!(state.rectangle_style, RectangleStyle::Outline);
+        assert_eq!(state.context_menu.as_ref().unwrap().kind, ContextMenuKind::RectangleStyle);
+        assert!(state.annotations.is_empty());
+        begin_editor_pointer(&mut state, (100.0, 100.0), &connection);
+        assert!(state.context_menu.is_none());
+        assert!(matches!(
+            state.draft_annotation,
+            Some(DraftAnnotation::Rectangle { style: RectangleStyle::Outline, .. })
+        ));
+        update_editor_pointer(&mut state, (240.0, 210.0), &connection);
+        finish_editor_pointer(&mut state, &connection);
+        assert!(matches!(
+            state.annotations.as_slice(),
+            [Annotation::Rectangle { start: (100.0, 100.0), end: (240.0, 210.0), style: RectangleStyle::Outline, .. }]
+        ));
+    }
+
+    #[test]
+    fn rectangle_popup_choices_draw_both_styles_without_changing_previous_shapes() {
+        let (connection, _server) = test_pointer_connection();
+        let mut state = rectangle_test_state();
+        for (style, start, end) in [
+            (RectangleStyle::Outline, (100.0, 100.0), (220.0, 200.0)),
+            (RectangleStyle::Solid, (520.0, 250.0), (350.0, 120.0)),
+        ] {
+            let previous = state.annotations.clone();
+            choose_rectangle_style(&mut state, style, &connection);
+            assert_eq!(state.rectangle_style, style);
+            assert_eq!(state.annotations, previous);
+            begin_editor_pointer(&mut state, start, &connection);
+            update_editor_pointer(&mut state, end, &connection);
+            finish_editor_pointer(&mut state, &connection);
+            assert!(matches!(state.annotations.last(), Some(Annotation::Rectangle {
+                style: actual, start: actual_start, end: actual_end, color, ..
+            }) if *actual == style && *actual_start == start && *actual_end == end && *color == DEFAULT_COLOR));
+        }
+        let shapes = state.annotations.clone();
+        undo_editor(&mut state);
+        assert_eq!(state.annotations, shapes[..1]);
+        redo_editor(&mut state);
+        assert_eq!(state.annotations, shapes);
+        // Clicking a solid rectangle's interior selects/moves it, preserving style.
+        begin_editor_pointer(&mut state, (400.0, 180.0), &connection);
+        assert!(state.moving.is_some());
+        update_editor_pointer(&mut state, (420.0, 200.0), &connection);
+        finish_editor_pointer(&mut state, &connection);
+        assert!(matches!(
+            state.annotations[1],
+            Annotation::Rectangle { style: RectangleStyle::Solid, start: (540.0, 270.0), .. }
+        ));
+        undo_editor(&mut state);
+        assert_eq!(state.annotations, shapes);
+        redo_editor(&mut state);
+        assert!(matches!(state.annotations[1], Annotation::Rectangle { style: RectangleStyle::Solid, .. }));
+    }
+
+    #[test]
+    fn rectangle_style_survives_tool_switch_and_escape_only_dismisses_popup() {
+        let (connection, _server) = test_pointer_connection();
+        let mut state = rectangle_test_state();
+        choose_rectangle_style(&mut state, RectangleStyle::Solid, &connection);
+        set_editor_tool(&mut state, EditorTool::Pen, &connection);
+        let button = rectangle_button_point(&state);
+        begin_editor_pointer(&mut state, button, &connection);
+        assert_eq!(state.rectangle_style, RectangleStyle::Solid);
+        handle_editor_key(&mut state, ESC_KEY, true, &connection);
+        assert!(state.context_menu.is_none());
+        assert!(state.outcome.is_none());
+        assert_eq!(state.active_tool, EditorTool::Rectangle);
+        assert_eq!(state.rectangle_style, RectangleStyle::Solid);
+        // Existing right-click line-width settings remain separate from fill style.
+        begin_editor_context_menu(&mut state, button, &connection);
+        assert_eq!(state.context_menu.as_ref().unwrap().kind, ContextMenuKind::Stroke);
+        apply_editor_context_choice(&mut state, ContextMenuKind::Stroke, 8);
+        assert_eq!(state.stroke_width, 8);
+        assert_eq!(state.rectangle_style, RectangleStyle::Solid);
+        assert!(state.annotations.is_empty());
+    }
+
+    #[test]
+    fn rectangle_style_menu_consumes_its_own_clicks_and_other_tools_remain_one_click_away() {
+        let (connection, _server) = test_pointer_connection();
+        let mut state = rectangle_test_state();
+        let button = rectangle_button_point(&state);
+        begin_editor_pointer(&mut state, button, &connection);
+        let header = state.context_menu.as_ref().unwrap().bounds;
+        begin_editor_pointer(&mut state, (f64::from(header.x + 10), f64::from(header.y + 10)), &connection);
+        assert!(state.draft_annotation.is_none());
+        assert!(state.annotations.is_empty());
+        begin_editor_pointer(&mut state, button, &connection);
+        let toolbar = toolbar_layout(state.selection_logical.unwrap(), state.logical_size.unwrap());
+        let pen = toolbar.buttons.iter().find(|(action, _)| *action == ToolbarAction::Tool(EditorTool::Pen)).unwrap().1;
+        begin_editor_pointer(&mut state, (f64::from(pen.x + 20), f64::from(pen.y + 20)), &connection);
+        assert_eq!(state.active_tool, EditorTool::Pen);
+        assert!(state.context_menu.is_none());
+        assert!(state.annotations.is_empty());
+    }
+
+    #[test]
+    fn rectangle_styles_and_custom_color_are_preserved_for_save_copy_and_pin() {
+        let (connection, _server) = test_pointer_connection();
+        let mut state = rectangle_test_state();
+        let color = [12, 200, 145, 255];
+        state.custom_color = color;
+        set_active_annotation_color(&mut state, PALETTE.len(), color);
+        for (style, start, end) in [
+            (RectangleStyle::Outline, (100.0, 100.0), (220.0, 200.0)),
+            (RectangleStyle::Solid, (350.0, 100.0), (520.0, 200.0)),
+        ] {
+            choose_rectangle_style(&mut state, style, &connection);
+            begin_editor_pointer(&mut state, start, &connection);
+            update_editor_pointer(&mut state, end, &connection);
+            finish_editor_pointer(&mut state, &connection);
+        }
+        let shapes = state.annotations.clone();
+        assert_eq!(shapes.len(), 2);
+        assert!(
+            shapes.iter().all(|shape| matches!(shape, Annotation::Rectangle { color: actual, .. } if *actual == color))
+        );
+        for copy in [false, true] {
+            accept_editor(&mut state, copy);
+            let Some(RuntimeOutcome::Accepted { annotations, copy: actual_copy, .. }) = state.outcome.take() else {
+                panic!("rectangle capture was not accepted");
+            };
+            assert_eq!(actual_copy, copy);
+            assert_eq!(annotations, shapes);
+        }
+        pin_editor(&mut state);
+        assert!(
+            matches!(state.outcome, Some(RuntimeOutcome::PinRequested { annotations, .. }) if annotations == shapes)
+        );
+    }
+
     #[test]
     fn consecutive_number_clicks_need_only_one_click_each_and_can_overlay_other_shapes() {
         let (connection, _server) = test_pointer_connection();
         let mut state = number_test_state();
         add_annotation(
             &mut state,
-            Annotation::Rectangle { start: (60.0, 60.0), end: (600.0, 300.0), width: 3, color: DEFAULT_COLOR },
+            Annotation::Rectangle {
+                start: (60.0, 60.0),
+                end: (600.0, 300.0),
+                width: 3,
+                color: DEFAULT_COLOR,
+                style: RectangleStyle::Outline,
+            },
         );
         for point in [(120.0, 120.0), (240.0, 120.0), (360.0, 120.0)] {
             begin_editor_pointer(&mut state, point, &connection);
@@ -4254,7 +4455,13 @@ mod tests {
         // A later rectangle must not mask number hit testing in numbering mode.
         add_annotation(
             &mut state,
-            Annotation::Rectangle { start: (60.0, 60.0), end: (600.0, 300.0), width: 3, color: DEFAULT_COLOR },
+            Annotation::Rectangle {
+                start: (60.0, 60.0),
+                end: (600.0, 300.0),
+                width: 3,
+                color: DEFAULT_COLOR,
+                style: RectangleStyle::Outline,
+            },
         );
         begin_editor_pointer(&mut state, (120.0, 120.0), &connection);
         assert!(state.moving.is_some());
@@ -4363,6 +4570,7 @@ mod tests {
                 end: (10.0, 10.0),
                 width: 3,
                 color: DEFAULT_COLOR,
+                style: RectangleStyle::Outline,
             }],
             ..RuntimeState::default()
         }
@@ -4765,6 +4973,7 @@ mod tests {
             end: (10.0, 10.0),
             width: 3,
             color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
         });
         let mut text = TextDraft::new((2.0, 3.0));
         assert!(text.insert_text("hello"));
@@ -4804,9 +5013,15 @@ mod tests {
             end: (50.0, 50.0),
             width: 3,
             color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
         });
-        state.draft_annotation =
-            Some(DraftAnnotation::Rectangle { start: (50.0, 50.0), end: (80.0, 80.0), width: 3, color: DEFAULT_COLOR });
+        state.draft_annotation = Some(DraftAnnotation::Rectangle {
+            start: (50.0, 50.0),
+            end: (80.0, 80.0),
+            width: 3,
+            color: DEFAULT_COLOR,
+            style: RectangleStyle::Outline,
+        });
         state.context_menu =
             Some(context_menu_layout(EditorTool::Rectangle, (40.0, 40.0), PixelSize { width: 800, height: 600 }));
         apply_editor_context_choice(&mut state, ContextMenuKind::Stroke, 8);
@@ -4815,6 +5030,13 @@ mod tests {
         assert!(state.context_menu.is_none());
         assert!(matches!(state.draft_annotation.as_ref(), Some(DraftAnnotation::Rectangle { width: 8, .. })));
         assert!(matches!(state.annotations[0], Annotation::Rectangle { width: 3, .. }));
+        apply_editor_context_choice(&mut state, ContextMenuKind::RectangleStyle, RectangleStyle::Solid.menu_value());
+        assert_eq!(state.rectangle_style, RectangleStyle::Solid);
+        assert!(matches!(
+            state.draft_annotation.as_ref(),
+            Some(DraftAnnotation::Rectangle { style: RectangleStyle::Solid, width: 8, .. })
+        ));
+        assert!(matches!(state.annotations[0], Annotation::Rectangle { style: RectangleStyle::Outline, .. }));
         let mut text = TextDraft::with_font_size((50.0, 50.0), 24);
         text.insert_text("中文");
         state.text_draft = Some(text);
@@ -4829,7 +5051,20 @@ mod tests {
         let color = PALETTE[6].1;
         let variants = [
             Annotation::Pen { points: vec![(30.0, 40.0), (80.0, 60.0)], width: 3, color },
-            Annotation::Rectangle { start: (30.0, 40.0), end: (80.0, 90.0), width: 3, color },
+            Annotation::Rectangle {
+                start: (30.0, 40.0),
+                end: (80.0, 90.0),
+                width: 3,
+                color,
+                style: RectangleStyle::Outline,
+            },
+            Annotation::Rectangle {
+                start: (30.0, 40.0),
+                end: (80.0, 90.0),
+                width: 3,
+                color,
+                style: RectangleStyle::Solid,
+            },
             Annotation::Arrow { start: (30.0, 40.0), end: (80.0, 60.0), width: 3, color },
             Annotation::Text { position: (30.0, 40.0), text: "文字".into(), font_size: 24, color },
             Annotation::Mosaic { start: (30.0, 40.0), end: (80.0, 90.0), block_size: 18 },
@@ -4891,7 +5126,13 @@ mod tests {
     fn only_one_annotation_is_selected_and_clicking_old_items_can_reselect() {
         let color = PALETTE[4].1;
         let mut state = RuntimeState::default();
-        let old = Annotation::Rectangle { start: (20.0, 20.0), end: (90.0, 90.0), width: 3, color };
+        let old = Annotation::Rectangle {
+            start: (20.0, 20.0),
+            end: (90.0, 90.0),
+            width: 3,
+            color,
+            style: RectangleStyle::Outline,
+        };
         let newest = Annotation::Arrow { start: (140.0, 100.0), end: (200.0, 150.0), width: 5, color };
         add_annotation(&mut state, old.clone());
         assert_eq!(state.selected_annotation, Some(0));
@@ -4951,7 +5192,16 @@ mod tests {
     fn double_click_existing_text_reopens_same_annotation_and_tracks_content_edits() {
         let mut state = RuntimeState::default();
         let color = PALETTE[8].1;
-        add_annotation(&mut state, Annotation::Rectangle { start: (12.0, 12.0), end: (30.0, 30.0), width: 3, color });
+        add_annotation(
+            &mut state,
+            Annotation::Rectangle {
+                start: (12.0, 12.0),
+                end: (30.0, 30.0),
+                width: 3,
+                color,
+                style: RectangleStyle::Outline,
+            },
+        );
         let old = Annotation::Text { position: (75.0, 120.0), text: "原来文字".into(), font_size: 40, color };
         add_annotation(&mut state, old.clone());
         assert_eq!(state.selected_annotation, Some(1));
@@ -5031,7 +5281,13 @@ mod tests {
         let screen = PixelSize { width: 1024, height: 768 };
         let mut state =
             RuntimeState { logical_size: Some(screen), custom_color: DEFAULT_COLOR, ..RuntimeState::default() };
-        let old = Annotation::Rectangle { start: (15.0, 15.0), end: (60.0, 60.0), width: 3, color: PALETTE[5].1 };
+        let old = Annotation::Rectangle {
+            start: (15.0, 15.0),
+            end: (60.0, 60.0),
+            width: 3,
+            color: PALETTE[5].1,
+            style: RectangleStyle::Outline,
+        };
         state.annotations.push(old.clone());
         state.draft_annotation =
             Some(DraftAnnotation::Arrow { start: (70.0, 70.0), end: (110.0, 110.0), width: 3, color: DEFAULT_COLOR });
