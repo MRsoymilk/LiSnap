@@ -6,6 +6,7 @@ mod magnifier;
 mod overlay;
 mod overlay_runtime;
 mod pin;
+mod pin_glow;
 mod selection;
 mod shm;
 mod wlr;

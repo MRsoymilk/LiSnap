@@ -25,6 +25,7 @@ use super::annotation::{
 use super::feedback::{EditorFeedback, FEEDBACK_SIZE, feedback_layout};
 use super::magnifier::{MAGNIFIER_SIZE, magnifier_preview};
 use super::pin::{PinInteraction, PinLayout, clip_surface, global_pointer, intersect, pin_layout};
+use super::pin_glow::{PinGlowGeometry, render_pin_glow};
 use super::selection::{ResizeHandle, resize_handle_rects, resize_hit_test, resized_selection};
 use rustix::{
     event::{PollFd, PollFlags, poll},
@@ -213,9 +214,16 @@ struct PinnedImage {
     header_buffer: wl_buffer::WlBuffer,
     header_size: PixelSize,
     backdrop_buffer: wl_buffer::WlBuffer,
+    glow: [PinGlowBuffer; 4],
     interaction: PinInteraction,
     pointer_output: Option<u32>,
     _file: File,
+}
+
+#[derive(Debug)]
+struct PinGlowBuffer {
+    buffer: wl_buffer::WlBuffer,
+    geometry: PinGlowGeometry,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +243,7 @@ struct PinOutputView {
     layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     image: OverlayQuad,
     header: OverlayQuad,
+    glow: [OverlayQuad; 4],
     configured: bool,
     mapped: bool,
 }
@@ -265,6 +274,8 @@ impl PinnedImage {
             width.checked_mul(4).ok_or_else(|| CaptureError::InvalidFrame("pin image stride overflow".into()))?;
         let header_bounds = AnnotationRect { x: 0, y: 0, width: layout.bounds.width, height: layout.header_height };
         let header_pixels = render_pin_header_patch(header_bounds);
+        let glow_patches =
+            render_pin_glow(PixelSize { width: layout.bounds.width as u32, height: layout.bounds.height as u32 })?;
         let header_offset = image
             .pixels()
             .len()
@@ -274,8 +285,9 @@ impl PinnedImage {
         let byte_len = usize::try_from(header_offset)
             .ok()
             .and_then(|len| len.checked_add(header_pixels.len()))
+            .and_then(|len| glow_patches.iter().try_fold(len, |len, patch| len.checked_add(patch.pixels.len())))
             .and_then(|len| i32::try_from(len).ok())
-            .ok_or_else(|| CaptureError::InvalidFrame("pin header SHM exceeds protocol range".into()))?;
+            .ok_or_else(|| CaptureError::InvalidFrame("pin decoration SHM exceeds protocol range".into()))?;
         let name = CString::new("lisnap-pinned-image")
             .map_err(|_| CaptureError::BackendFailure("invalid pin memfd name".into()))?;
         let fd = memfd_create(name.as_c_str(), MemfdFlags::CLOEXEC)
@@ -289,6 +301,10 @@ impl PinnedImage {
             .and_then(|_| file.write_all(&pixels))
             .and_then(|_| file.write_all(&header_pixels))
             .map_err(|error| CaptureError::BackendFailure(format!("writing pin SHM failed: {error}")))?;
+        for patch in &glow_patches {
+            file.write_all(&patch.pixels)
+                .map_err(|error| CaptureError::BackendFailure(format!("writing pin glow SHM failed: {error}")))?;
+        }
         let pool = factory.shm.create_pool(file.as_fd(), byte_len, factory.queue_handle, ());
         let backdrop_buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, factory.queue_handle, ());
         let image_buffer =
@@ -307,6 +323,22 @@ impl PinnedImage {
             factory.queue_handle,
             (),
         );
+        let mut glow_offset = header_offset + header_pixels.len() as i32;
+        let glow = glow_patches.map(|patch| {
+            let size = patch.geometry.size;
+            let buffer = pool.create_buffer(
+                glow_offset,
+                size.width as i32,
+                size.height as i32,
+                (size.width * 4) as i32,
+                wl_shm::Format::Argb8888,
+                factory.queue_handle,
+                (),
+            );
+            // Total SHM length was checked above; each strip and offset fits i32.
+            glow_offset += patch.pixels.len() as i32;
+            PinGlowBuffer { buffer, geometry: patch.geometry }
+        });
         pool.destroy();
         let mut views = Vec::new();
         for output in outputs {
@@ -319,6 +351,7 @@ impl PinnedImage {
             header_buffer,
             header_size: PixelSize { width: layout.bounds.width as u32, height: layout.header_height as u32 },
             backdrop_buffer,
+            glow,
             interaction,
             pointer_output: outputs.iter().find(|output| output.source).map(|output| output.global_name),
             _file: file,
@@ -331,6 +364,14 @@ impl PinnedImage {
             if !view.configured {
                 continue;
             }
+            for (quad, glow) in view.glow.iter().zip(&self.glow) {
+                if let Some(bounds) = glow.geometry.bounds(layout.bounds) {
+                    Self::present_quad(quad, &glow.buffer, bounds, view.logical, glow.geometry.size);
+                } else {
+                    quad.surface.attach(None, 0, 0);
+                    quad.surface.commit();
+                }
+            }
             Self::present_quad(&view.image, &self.image_buffer, layout.image, view.logical, self.image_size);
             Self::present_quad(
                 &view.header,
@@ -339,6 +380,7 @@ impl PinnedImage {
                 view.logical,
                 self.header_size,
             );
+            // The glow is visual only: retain the original frame's input bounds.
             let region = compositor.create_region(queue_handle, ());
             if let Some(visible) = intersect(layout.bounds, view.logical) {
                 region.add(visible.x - view.logical.x, visible.y - view.logical.y, visible.width, visible.height);
@@ -385,6 +427,9 @@ impl PinnedImage {
         }
         self.image_buffer.destroy();
         self.header_buffer.destroy();
+        for glow in self.glow {
+            glow.buffer.destroy();
+        }
         self.backdrop_buffer.destroy();
     }
 }
@@ -426,6 +471,16 @@ impl PinOutputView {
             parent.commit();
             (parent, viewport, Some(layer))
         };
+        // All quads have empty input regions; the parent handles frame input.
+        let glow = std::array::from_fn(|_| {
+            OverlayVisuals::create_quad(
+                factory.compositor,
+                factory.subcompositor,
+                viewporter,
+                &parent,
+                factory.queue_handle,
+            )
+        });
         let image = OverlayVisuals::create_quad(
             factory.compositor,
             factory.subcompositor,
@@ -433,6 +488,9 @@ impl PinOutputView {
             &parent,
             factory.queue_handle,
         );
+        for quad in &glow {
+            quad.subsurface.place_below(&image.surface);
+        }
         let header = OverlayVisuals::create_quad(
             factory.compositor,
             factory.subcompositor,
@@ -449,13 +507,14 @@ impl PinOutputView {
             layer_surface,
             image,
             header,
+            glow,
             configured: output.source,
             mapped: false,
         }
     }
 
     fn destroy(self) {
-        for quad in [self.image, self.header] {
+        for quad in self.glow.into_iter().chain([self.image, self.header]) {
             quad.viewport.destroy();
             quad.subsurface.destroy();
             quad.surface.destroy();
