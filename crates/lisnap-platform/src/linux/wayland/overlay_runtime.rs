@@ -19,9 +19,8 @@ use super::annotation::{
     draft_damage_regions, key_to_ascii, normalized_rect, number_radius, preload_system_font,
     rectangle_style_menu_layout, render_annotations_patch_with_source, render_context_menu_patch,
     render_draft_patch_with_move, render_feedback_patch, render_magnifier_patch, render_pin_header_patch,
-    render_selection_dimensions_patch, render_toolbar_patch_with_color, rgba_to_wayland_argb_in_place,
-    selected_annotation_damage, selected_annotation_hit_test, selection_dimensions_layout, toolbar_layout,
-    translate_annotation_in_selection,
+    render_selection_dimensions_patch, render_toolbar_patch, rgba_to_wayland_argb_in_place, selected_annotation_damage,
+    selected_annotation_hit_test, selection_dimensions_layout, toolbar_layout, translate_annotation_in_selection,
 };
 use super::feedback::{EditorFeedback, FEEDBACK_SIZE, feedback_layout};
 use super::magnifier::{MAGNIFIER_SIZE, magnifier_preview};
@@ -2159,7 +2158,7 @@ fn redraw_editor(state: &mut RuntimeState, connection: &Connection) {
     if state.toolbar_dirty && state.runtime_error.is_none() && surfaces.toolbar_layer.has_available_buffer() {
         let toolbar = toolbar_layout(selection, logical_size);
         let color = active_annotation_color(state);
-        let pixels = render_toolbar_patch_with_color(&toolbar, state.active_tool, color);
+        let pixels = render_toolbar_patch(&toolbar, state.active_tool, color, state.rectangle_style);
         match surfaces.toolbar_layer.redraw_patch(toolbar.bounds, &pixels) {
             Ok(true) => {
                 state.toolbar_dirty = false;
@@ -2637,6 +2636,7 @@ fn apply_editor_context_choice(state: &mut RuntimeState, kind: ContextMenuKind, 
         ContextMenuKind::RectangleStyle => {
             if let Some(style) = RectangleStyle::from_menu_value(value) {
                 state.rectangle_style = style;
+                state.toolbar_dirty = true;
                 if let Some(DraftAnnotation::Rectangle { style: current, .. }) = state.draft_annotation.as_mut() {
                     *current = style;
                     state.draft_dirty = true;
@@ -4347,6 +4347,47 @@ mod tests {
         assert_eq!(state.stroke_width, 8);
         assert_eq!(state.rectangle_style, RectangleStyle::Solid);
         assert!(state.annotations.is_empty());
+    }
+
+    #[test]
+    fn rectangle_style_choices_refresh_toolbar_and_reopened_popup() {
+        let (connection, _server) = test_pointer_connection();
+        let mut state = rectangle_test_state();
+        let toolbar = toolbar_layout(state.selection_logical.unwrap(), state.logical_size.unwrap());
+        for style in [RectangleStyle::Solid, RectangleStyle::Outline] {
+            let button = rectangle_button_point(&state);
+            begin_editor_pointer(&mut state, button, &connection);
+            let option = state
+                .context_menu
+                .as_ref()
+                .unwrap()
+                .options
+                .iter()
+                .find(|(value, _)| *value == style.menu_value())
+                .unwrap()
+                .1;
+            // Opening the menu also dirties the toolbar; isolate the update
+            // caused by choosing a style so a stale icon cannot pass this test.
+            state.toolbar_dirty = false;
+            begin_editor_pointer(&mut state, (f64::from(option.x + 20), f64::from(option.y + 17)), &connection);
+            finish_editor_pointer(&mut state, &connection);
+            assert!(state.toolbar_dirty);
+            assert_eq!(state.rectangle_style, style);
+            let actual = render_toolbar_patch(&toolbar, state.active_tool, DEFAULT_COLOR, state.rectangle_style);
+            let expected = render_toolbar_patch(&toolbar, EditorTool::Rectangle, DEFAULT_COLOR, style);
+            assert_eq!(actual, expected);
+            set_editor_tool(&mut state, EditorTool::Pen, &connection);
+            begin_editor_pointer(&mut state, button, &connection);
+            let menu = state.context_menu.as_ref().unwrap();
+            assert_eq!(menu.kind, ContextMenuKind::RectangleStyle);
+            let selected = state.rectangle_style.menu_value();
+            assert_eq!(selected, style.menu_value());
+            let pixels = render_context_menu_patch(menu, selected, DEFAULT_COLOR, None);
+            let different = render_context_menu_patch(menu, 1 - selected, DEFAULT_COLOR, None);
+            assert_ne!(pixels, different);
+            handle_editor_key(&mut state, ESC_KEY, true, &connection);
+            assert!(state.annotations.is_empty());
+        }
     }
 
     #[test]

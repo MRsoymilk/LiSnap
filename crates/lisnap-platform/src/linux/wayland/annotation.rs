@@ -662,6 +662,7 @@ static SYSTEM_FONT_LOADING: AtomicBool = AtomicBool::new(false);
 
 const PEN_ICON: &str = include_str!("../../../../../res/icons/toolbar/pen.svg");
 const RECTANGLE_ICON: &str = include_str!("../../../../../res/icons/toolbar/rectangle.svg");
+const RECTANGLE_SOLID_ICON: &str = include_str!("../../../../../res/icons/toolbar/rectangle-solid.svg");
 const ARROW_ICON: &str = include_str!("../../../../../res/icons/toolbar/arrow.svg");
 const TEXT_ICON: &str = include_str!("../../../../../res/icons/toolbar/text.svg");
 const NUMBER_ICON: &str = include_str!("../../../../../res/icons/toolbar/number.svg");
@@ -822,10 +823,15 @@ pub(crate) fn render_pin_header_patch(bounds: RectI) -> Vec<u8> {
     finish_patch(raster)
 }
 
-pub(crate) fn render_toolbar_patch_with_color(toolbar: &ToolbarLayout, tool: EditorTool, color: [u8; 4]) -> Vec<u8> {
+pub(crate) fn render_toolbar_patch(
+    toolbar: &ToolbarLayout,
+    tool: EditorTool,
+    color: [u8; 4],
+    rectangle_style: RectangleStyle,
+) -> Vec<u8> {
     let mut raster = patch_raster(toolbar.bounds);
     raster.clip = None;
-    draw_toolbar(&mut raster, toolbar, tool, color);
+    draw_toolbar(&mut raster, toolbar, tool, color, rectangle_style);
     finish_patch(raster)
 }
 
@@ -1576,7 +1582,13 @@ pub(crate) fn key_to_ascii(key: u32, shift: bool) -> Option<char> {
     Some(if shift { pair.1 } else { pair.0 })
 }
 
-fn draw_toolbar(raster: &mut Raster, toolbar: &ToolbarLayout, tool: EditorTool, selected_color: [u8; 4]) {
+fn draw_toolbar(
+    raster: &mut Raster,
+    toolbar: &ToolbarLayout,
+    tool: EditorTool,
+    selected_color: [u8; 4],
+    rectangle_style: RectangleStyle,
+) {
     raster.fill_rect(toolbar.bounds, TOOLBAR_BG);
     for (action, rect) in &toolbar.buttons {
         let active = matches!(action, ToolbarAction::Tool(active_tool) if *active_tool == tool);
@@ -1584,16 +1596,22 @@ fn draw_toolbar(raster: &mut Raster, toolbar: &ToolbarLayout, tool: EditorTool, 
         if *action == ToolbarAction::Color {
             raster.fill_rect(RectI { x: rect.x + 9, y: rect.y + 9, width: 22, height: 22 }, selected_color);
         } else {
-            let (svg, color) = toolbar_icon(*action);
+            let (svg, color) = toolbar_icon(*action, rectangle_style);
             draw_svg_icon(raster, *rect, svg, color);
         }
     }
 }
 
-fn toolbar_icon(action: ToolbarAction) -> (&'static str, [u8; 4]) {
+fn toolbar_icon(action: ToolbarAction, rectangle_style: RectangleStyle) -> (&'static str, [u8; 4]) {
     match action {
         ToolbarAction::Tool(EditorTool::Pen) => (PEN_ICON, TOOLBAR_ICON),
-        ToolbarAction::Tool(EditorTool::Rectangle) => (RECTANGLE_ICON, TOOLBAR_ICON),
+        ToolbarAction::Tool(EditorTool::Rectangle) => (
+            match rectangle_style {
+                RectangleStyle::Outline => RECTANGLE_ICON,
+                RectangleStyle::Solid => RECTANGLE_SOLID_ICON,
+            },
+            TOOLBAR_ICON,
+        ),
         ToolbarAction::Tool(EditorTool::Arrow) => (ARROW_ICON, TOOLBAR_ICON),
         ToolbarAction::Tool(EditorTool::Text) => (TEXT_ICON, TOOLBAR_ICON),
         ToolbarAction::Tool(EditorTool::Number) => (NUMBER_ICON, TOOLBAR_ICON),
@@ -1646,16 +1664,17 @@ fn draw_svg_icon(raster: &mut Raster, bounds: RectI, svg: &str, color: [u8; 4]) 
         let stroke = svg_number(tag, "stroke-width").unwrap_or(2.0);
         let top_left = map(x, y);
         let bottom_right = map(x + width, y + height);
-        raster.draw_rect_outline(
-            RectI {
-                x: top_left.0,
-                y: top_left.1,
-                width: bottom_right.0 - top_left.0,
-                height: bottom_right.1 - top_left.1,
-            },
-            (stroke * scale).round().max(1.0) as i32,
-            color,
-        );
+        let rect = RectI {
+            x: top_left.0,
+            y: top_left.1,
+            width: bottom_right.0 - top_left.0,
+            height: bottom_right.1 - top_left.1,
+        };
+        if svg_attr(tag, "fill") == Some("currentColor") {
+            raster.fill_rect(rect, color);
+        } else {
+            raster.draw_rect_outline(rect, (stroke * scale).round().max(1.0) as i32, color);
+        }
     });
 
     visit_svg_tags(svg, "<polyline", |tag| {
@@ -2517,13 +2536,43 @@ mod tests {
                 pixels: vec![0; 40 * 40 * 4],
                 clip: None,
             };
-            let (svg, color) = toolbar_icon(action);
+            let (svg, color) = toolbar_icon(action, RectangleStyle::Outline);
             assert!(svg.starts_with("<svg"));
             draw_svg_icon(&mut raster, RectI { x: 0, y: 0, width: 40, height: 40 }, svg, color);
             assert!(
                 raster.pixels.chunks_exact(4).any(|pixel| pixel[3] != 0),
                 "SVG icon for {action:?} rendered no pixels"
             );
+        }
+    }
+
+    #[test]
+    fn rectangle_toolbar_icon_tracks_style_even_when_another_tool_is_active() {
+        let toolbar =
+            toolbar_layout(RectI { x: 100, y: 100, width: 400, height: 200 }, PixelSize { width: 1024, height: 768 });
+        let rectangle =
+            toolbar.buttons.iter().find(|(action, _)| *action == ToolbarAction::Tool(EditorTool::Rectangle)).unwrap().1;
+        for tool in [EditorTool::Rectangle, EditorTool::Pen] {
+            let outline = render_toolbar_patch(&toolbar, tool, DEFAULT_COLOR, RectangleStyle::Outline);
+            let solid = render_toolbar_patch(&toolbar, tool, DEFAULT_COLOR, RectangleStyle::Solid);
+            let center = ((rectangle.y + rectangle.height / 2 - toolbar.bounds.y) as usize
+                * toolbar.bounds.width as usize
+                + (rectangle.x + rectangle.width / 2 - toolbar.bounds.x) as usize)
+                * 4;
+            assert!(outline[center + 3] < 255, "outline icon should have an empty center");
+            assert_eq!(&solid[center..center + 4], &[TOOLBAR_ICON[2], TOOLBAR_ICON[1], TOOLBAR_ICON[0], 255]);
+            let mut changed = 0;
+            for (index, (a, b)) in outline.as_chunks::<4>().0.iter().zip(solid.as_chunks::<4>().0).enumerate() {
+                if a != b {
+                    changed += 1;
+                    let point = (
+                        f64::from(toolbar.bounds.x) + (index % toolbar.bounds.width as usize) as f64,
+                        f64::from(toolbar.bounds.y) + (index / toolbar.bounds.width as usize) as f64,
+                    );
+                    assert!(rectangle.contains(point), "style must not change other toolbar buttons");
+                }
+            }
+            assert!(changed > 0);
         }
     }
 
@@ -3017,8 +3066,8 @@ mod tests {
         let toolbar = toolbar_layout(selection, size);
         assert_eq!(toolbar.buttons[0].0, ToolbarAction::Color);
         assert!(toolbar.buttons.iter().any(|(a, _)| *a == ToolbarAction::Tool(EditorTool::Mosaic)));
-        let a = render_toolbar_patch_with_color(&toolbar, EditorTool::Pen, PALETTE[0].1);
-        let b = render_toolbar_patch_with_color(&toolbar, EditorTool::Pen, PALETTE[6].1);
+        let a = render_toolbar_patch(&toolbar, EditorTool::Pen, PALETTE[0].1, RectangleStyle::Outline);
+        let b = render_toolbar_patch(&toolbar, EditorTool::Pen, PALETTE[6].1, RectangleStyle::Outline);
         assert_ne!(a, b);
         let menu = color_menu_layout((300.0, 250.0), size);
         assert_eq!(menu.kind, ContextMenuKind::Color);
@@ -3249,7 +3298,7 @@ mod tests {
         assert_eq!(toolbar.hit_test((f64::from(pin.x + 10), f64::from(pin.y + 10))), Some(ToolbarAction::Pin));
         assert!(pin.x + pin.width <= toolbar.bounds.x + toolbar.bounds.width);
         let mut raster = patch_raster(RectI { x: 0, y: 0, width: 24, height: 24 });
-        let (svg, color) = toolbar_icon(ToolbarAction::Pin);
+        let (svg, color) = toolbar_icon(ToolbarAction::Pin, RectangleStyle::Outline);
         assert!(svg.contains("<svg"));
         draw_svg_icon(&mut raster, RectI { x: 0, y: 0, width: 24, height: 24 }, svg, color);
         assert!(raster.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
